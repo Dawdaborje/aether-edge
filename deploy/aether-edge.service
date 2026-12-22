@@ -1,0 +1,27 @@
+[Unit]
+Description=NetOps edge: RADIUS, WireGuard peers and disconnects for Aether
+# The second one matters only when Aether is on another server.
+After=network-online.target wg-quick@wg-aether.service
+Wants=network-online.target
+
+[Service]
+User=aether-edge
+Group=aether-edge
+# One client. For many, a folder with one file each: ExecStart=/usr/local/bin/aether-edge /etc/aether-edge.d
+ExecStart=/usr/local/bin/aether-edge /etc/aether-edge.toml
+Restart=always
+RestartSec=3
+StateDirectory=aether-edge
+# Only what it needs: its tunnel and the firewall around it. Both stay up when it stops; --down takes them away.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+ReadWritePaths=/var/lib/aether-edge
+
+[Install]
+WantedBy=multi-user.target

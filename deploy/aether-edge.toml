@@ -1,0 +1,18 @@
+# /etc/aether-edge.toml  (chmod 600, owner aether-edge): it holds the hook secrets.
+aether_url = "http://127.0.0.1:8080"     # Aether on this machine; on another one: "http://10.87.0.1:8081" (see README)
+organization = "tok_org_xxxxxxxx"        # the database name in /api/hooks/<organization>/netops/...
+
+# The secrets an organization administrator made for each inbound hook of NetOps.
+radius_token = ""
+edge_state_token = ""
+edge_report_token = ""
+
+# Only with many clients: this client's tunnel addresses, the same as its NetOps setting.
+# blocks = ["10.88.1.0/24"]
+
+# wg_interface = "wg-netops"
+# listen_ip = "10.88.0.1"
+# auth_port = 1812
+# acct_port = 1813
+# state_dir = "/var/lib/aether-edge"
+# poll_secs = 5

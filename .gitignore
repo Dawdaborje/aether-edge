@@ -1,0 +1,5 @@
+target/
+__pycache__/
+clients/
+*.key
+/netops-edge.toml

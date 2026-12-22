@@ -1,0 +1,26 @@
+# HTTPS for every client: acme.example.com, beta.example.com, ...
+# A wildcard certificate needs a Caddy built with your DNS provider's module (caddy add-package github.com/caddy-dns/<provider>)
+# and its API token in the environment. DNS: *.example.com and example.com point at this server.
+# Aether then runs with: [server] trusted_proxies = ["127.0.0.1"], and [tenancy] mode = "multi", org_resolution = "subdomain".
+# A router's own name, acme-wifi.example.com, is answered by the router itself and never comes here.
+example.com, *.example.com {
+	tls {
+		dns <provider> {env.DNS_API_TOKEN}
+	}
+	# Only a router's enrol hook is called from outside. The others carry RADIUS secrets and are for this machine only.
+	@inner path_regexp ^/api/hooks/[^/]+/netops/(radius|edge_state|edge_report)/?$
+	respond @inner 404
+	reverse_proxy 127.0.0.1:8080
+}
+
+# Only when the edge runs on another server: the three inner hooks, for the private tunnel wg-aether alone.
+http://10.87.0.1:8081 {
+	bind 10.87.0.1
+	@edge path_regexp ^/api/hooks/[^/]+/netops/(radius|edge_state|edge_report)/?$
+	handle @edge {
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle {
+		respond 404
+	}
+}
