@@ -36,7 +36,8 @@ impl Api<TcpStream> {
     pub fn login(router: IpAddr, user: &str, password: &str) -> Result<Api<TcpStream>, String> {
         let wait = Duration::from_secs(5);
         let stream = TcpStream::connect_timeout(&SocketAddr::new(router, API_PORT), wait).map_err(|e| format!("{router}: {e}"))?;
-        stream.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
+        // The router itself waits 9 s for a device that does not answer SNMP. Giving up sooner would take that late answer for the next one.
+        stream.set_read_timeout(Some(Duration::from_secs(12))).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(wait)).map_err(|e| e.to_string())?;
         let mut api = Api { stream };
         api.call(&["/login", &format!("=name={user}"), &format!("=password={password}")])
@@ -377,15 +378,19 @@ pub fn devices<S: Read + Write>(api: &mut Api<S>, probes: &[Probe], own: &[Strin
                 if let Some(value) = asked.ok().and_then(|rows| rows.into_iter().find_map(|mut r| r.remove("value"))) {
                     snmp.insert(oid.clone(), json!(value));
                 }
+                // Every SNMP device answers the first question. With a wrong word the router waits seconds for each one.
+                if snmp.is_empty() {
+                    break;
+                }
             }
         }
         // Only a device that answered: a silent one would be waited for once per question.
         if !snmp.is_empty() {
-            for oid in p.lists.iter().take(5) {
+            for oid in p.lists.iter().take(6) {
                 if let Ok(rows) = api.call(&["/tool/snmp-walk", &format!("=address={address}"), &format!("=community={}", p.community), &format!("=oid={oid}")]) {
-                    // A walk may run on into the next column.
+                    // A walk may run on into the next column. An empty cell keeps its place, so that columns match row by row.
                     let inside = |r: &Row| r.get("oid").is_none_or(|o| o.trim_start_matches('.').starts_with(&format!("{oid}.")));
-                    let values: Vec<String> = rows.into_iter().filter(inside).filter_map(|mut r| r.remove("value")).take(500).collect();
+                    let values: Vec<String> = rows.into_iter().filter(inside).map(|mut r| r.remove("value").unwrap_or_default()).take(500).collect();
                     snmp.insert(oid.clone(), json!(values));
                 }
             }
@@ -592,6 +597,16 @@ mod tests {
     }
 
     #[test]
+    fn a_device_with_another_snmp_word_is_asked_once() {
+        let probe = Probe { id: "a".into(), address: "10.5.50.20".into(), community: "wrong".into(), oids: vec!["1.1".into(), "1.2".into(), "1.3".into()], lists: vec!["1.9".into()], ..Default::default() };
+        let mut api = fake(&[&["!done"], &["!done"], &["!re", "=received=1"], &["!done"], &["!done"], &["!done"], &["!done"], &["!done"], &["!done"], &["!done"]]);
+        let v = devices(&mut api, &[probe], &[]).unwrap();
+        assert_eq!((&v["answers"][0]["up"], &v["answers"][0]["snmp"]), (&json!(true), &json!({})));
+        let sent = String::from_utf8_lossy(&api.stream.sent).to_string();
+        assert_eq!((sent.matches("/tool/snmp-get").count(), sent.matches("/tool/snmp-walk").count()), (1, 0));
+    }
+
+    #[test]
     fn devices_are_found_by_mac_pinged_and_asked() {
         let probes = [
             Probe { id: "a".into(), mac: "aa:bb:cc:dd:ee:01".into(), address: "10.5.50.9".into(), community: "c".into(), oids: vec!["1.3.6.1.2.1.1.5.0".into()], lists: vec!["1.9.1".into()] },
@@ -603,14 +618,14 @@ mod tests {
             &["!re", "=mac-address=AA:BB:CC:DD:EE:08", "=on-interface=ether3"], &["!re", "=mac-address=AA:BB:CC:DD:EE:08", "=on-interface=ether3", "=vid=2"],
             &["!re", "=mac-address=AA:00:00:00:00:01", "=on-interface=ether4"], &["!re", "=mac-address=AA:00:00:00:00:FF", "=on-interface=ether4", "=local=true"], &["!re", "=mac-address=AA:00:00:00:00:07", "=on-interface=ether4"], &["!done"],
             &["!re", "=received=1"], &["!done"], &["!re", "=oid=1.3.6.1.2.1.1.5.0", "=value=Lobby"], &["!done"],
-            &["!re", "=oid=1.9.1.1", "=value=phone"], &["!re", "=oid=1.9.1.2", "=value=tablet"], &["!re", "=oid=1.9.2.1", "=value=next column"], &["!done"],
+            &["!re", "=oid=1.9.1.1", "=value=phone"], &["!re", "=oid=1.9.1.2"], &["!re", "=oid=1.9.1.3", "=value=tablet"], &["!re", "=oid=1.9.2.1", "=value=next column"], &["!done"],
             &["!re", "=identity=sw1", "=mac-address=AA:00:00:00:00:01"], &["!done"],
             &["!re", "=mac-address=AA:00:00:00:00:03"], &["!done"],
             &["!re", "=mac-address=AA:00:00:00:00:07", "=host-name=this-server"], &["!re", "=mac-address=AA:00:00:00:00:01"], &["!re", "=mac-address=AA:00:00:00:00:02", "=host-name=TL-WR840N"], &["!re", "=mac-address=AA:00:00:00:00:03"], &["!done"],
             &["!re", "=mac-address=AA:BB:CC:DD:EE:09"], &["!re", "=mac-address=aa:bb:cc:dd:ee:09"], &["!re", "=mac-address=AA:BB:CC:DD:EE:08"], &["!done"],
         ]);
         let v = devices(&mut api, &probes, &["aa:00:00:00:00:07".into()]).unwrap();
-        assert_eq!(v["answers"][0], json!({ "id": "a", "up": true, "closed": false, "address": "10.5.50.20", "snmp": { "1.3.6.1.2.1.1.5.0": "Lobby", "1.9.1": ["phone", "tablet"] } }));
+        assert_eq!(v["answers"][0], json!({ "id": "a", "up": true, "closed": false, "address": "10.5.50.20", "snmp": { "1.3.6.1.2.1.1.5.0": "Lobby", "1.9.1": ["phone", "", "tablet"] } }));
         let names: Vec<_> = v["seen"].as_array().unwrap().iter().map(|s| s["name"].as_str()).collect();
         assert_eq!(names, [Some("sw1"), Some("TL-WR840N")], "a quiet box is listed once, a signed-in guest is not");
         assert_eq!(v["answers"][1]["up"], false);
