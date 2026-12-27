@@ -148,6 +148,11 @@ pub fn health<S: Read + Write>(api: &mut Api<S>) -> Result<Value, String> {
     put("cpu", number(&resource, "cpu-load"));
     put("memory", used("total-memory", "free-memory"));
     put("disk", used("total-hdd-space", "free-hdd-space"));
+    // The amounts behind the percentages: bytes, cores and MHz.
+    for (key, name) in [("memory_total", "total-memory"), ("memory_free", "free-memory"), ("disk_total", "total-hdd-space"), ("disk_free", "free-hdd-space"),
+                        ("cpu_count", "cpu-count"), ("cpu_mhz", "cpu-frequency")] {
+        put(key, number(&resource, name));
+    }
     put("uptime", resource.get("uptime").and_then(|t| seconds(t)).map(|s| s as f64));
 
     // Version 7 answers a row per sensor; a router without sensors refuses or answers nothing.
@@ -653,7 +658,7 @@ mod tests {
     #[test]
     fn a_router_without_sensors_or_radios_still_reports() {
         let v = health(&mut fake(&[
-            &["!re", "=cpu-load=7", "=total-memory=1000", "=free-memory=750", "=uptime=1h", "=version=7.25.3", "=board-name=hAP ax^2"], &["!done"],
+            &["!re", "=cpu-load=7", "=cpu-count=16", "=cpu-frequency=2000", "=total-memory=1000", "=free-memory=750", "=uptime=1h", "=version=7.25.3", "=board-name=hAP ax^2"], &["!done"],
             &["!trap", "=message=no such command"], &["!done"], // sensors
             &["!done"], // PoE: none
             &["!re", "=name=ether1", "=type=ether", "=running=true", "=rx-byte=10", "=tx-byte=20"], &["!re", "=name=halcyon", "=type=wg"], &["!done"],
@@ -664,7 +669,8 @@ mod tests {
             &["!done"], // RouterBOARD: none (CHR/x86-style)
         ])).unwrap();
         assert_eq!((v["cpu"].as_f64(), v["memory"].as_f64(), v["uptime"].as_f64()), (Some(7.0), Some(25.0), Some(3600.0)));
-        assert!(v.get("temperature").is_none() && v.get("disk").is_none());
+        assert_eq!((v["memory_total"].as_f64(), v["memory_free"].as_f64(), v["cpu_count"].as_f64(), v["cpu_mhz"].as_f64()), (Some(1000.0), Some(750.0), Some(16.0), Some(2000.0)));
+        assert!(v.get("temperature").is_none() && v.get("disk").is_none() && v.get("disk_total").is_none());
         assert_eq!(v["ports"], json!([{ "name": "ether1", "running": true, "rx": 10, "tx": 20, "poe": null }]));
         assert_eq!(v["wan"], "ether1");
         assert_eq!((v["wifi"].clone(), v["guests"].as_i64()), (json!([]), Some(0)));
