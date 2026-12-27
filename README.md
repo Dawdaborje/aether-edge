@@ -24,7 +24,7 @@ cannot answer is rejected; accounting Aether cannot take is kept in `state_dir/a
 cargo run -- clients -w --key wg.key
 ```
 
-`clients` is a folder with one settings file per client (mode 600, see `deploy/aether-edge.toml`); one file works too. `-w` asks for your sudo password
+`clients` is a folder with one settings file per client (mode 600, or 640 with the edge's own group; see `deploy/aether-edge.toml`); one file works too. `-w` asks for your sudo password
 when it needs it and makes `wg.key` if there is none. Git ignores `clients/` and `*.key`: they hold secrets.
 
 It makes the tunnel `wg-netops` and the firewall around it, gives up root (it goes on as you, with the right to change networks only), and prints
@@ -41,6 +41,9 @@ sudo install -m 600 -o aether-edge deploy/aether-edge.toml /etc/aether-edge.toml
 sudo install -m 600 -o aether-edge /dev/null /etc/aether-edge.key && wg genkey | sudo tee /etc/aether-edge.key >/dev/null
 sudo install -m 644 deploy/aether-edge.service /etc/systemd/system/ && sudo systemctl enable --now aether-edge
 ```
+
+On Ubuntu, AppArmor lets `wg` read keys in `/etc/wireguard` only: keep the key there (folder `root:aether-edge`, mode 710) and add
+`--key /etc/wireguard/aether-edge.key` to `ExecStart`.
 
 ## On a server of its own
 
@@ -65,7 +68,8 @@ Make the three hook secrets in NetOps (`/api/ui/inbound/netops/<name>/secret` as
 Give a folder in place of the file: `ExecStart=/usr/local/bin/aether-edge /etc/aether-edge.d`, one `<client>.toml` each, with
 `blocks = ["10.88.1.0/24"]`. State is kept per client. `deploy/add-client.py` makes the organization `org_<client>`, its hook
 secrets, a free block and the file; `--help` explains it. `deploy/Caddyfile` gives every client its subdomain and keeps the three
-inner hooks off the internet. Files are read again every few seconds, so adding or removing a client needs no restart.
+inner hooks off the internet. Aether Platform does the same by itself for clients whose plan has NetOps; its user then writes the
+folder (`chown platform:aether-edge`, `chmod 2750`). Use one or the other for a folder. Files are read again every few seconds, so adding or removing a client needs no restart.
 
 ## Test
 

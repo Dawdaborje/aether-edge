@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::MetadataExt;
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 pub struct Config {
@@ -51,6 +51,11 @@ fn range(block: &str) -> Option<(u32, u32)> {
     (ip % size == 0 && ip >> 16 == (10 << 8 | 88)).then_some((ip, ip + (size - 1)))
 }
 
+/// Nothing for others, and reading at most for our own group.
+fn private(mode: u32, group: u32, ours: Option<u32>) -> bool {
+    mode & 0o037 == 0 && (mode & 0o040 == 0 || ours == Some(group))
+}
+
 fn name_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
@@ -68,10 +73,12 @@ impl Config {
         toml::from_str("aether_url = \"\"\norganization = \"\"\nradius_token = \"\"\nedge_state_token = \"\"\nedge_report_token = \"\"\n").ok()
     }
 
-    /// Refuses a file other users can read: it holds the hook secrets.
+    /// Refuses a file other users can read: it holds the hook secrets. The edge's own group may read it, so that a program
+    /// under another user, such as Aether Platform, can write it (mode 640).
     pub fn load(path: &str) -> Result<Config, String> {
-        let mode = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.permissions().mode();
-        if mode & 0o077 != 0 {
+        let file = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+        // The owner of /proc/self is the user and group this process runs as.
+        if !private(file.mode(), file.gid(), std::fs::metadata("/proc/self").ok().map(|me| me.gid())) {
             return Err(format!("{path} must not be readable by others (chmod 600)"));
         }
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
@@ -147,6 +154,7 @@ pub fn load_all(path: &str, before: &BTreeMap<String, Config>) -> (BTreeMap<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn folder(name: &str, files: &[(&str, &str, &str)]) -> String {
         let dir = std::env::temp_dir().join(format!("aether-edge-{name}-{}", std::process::id()));
@@ -160,6 +168,20 @@ mod tests {
         let path = format!("{dir}/{file}");
         std::fs::write(&path, format!("aether_url = \"http://127.0.0.1:1\"\norganization = \"{org}\"\nradius_token = \"a\"\nedge_state_token = \"b\"\nedge_report_token = \"c\"\nblocks = [{blocks}]\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn only_the_edge_and_its_own_group_may_read_a_file() {
+        assert!(private(0o100600, 5, Some(7)) && private(0o100640, 7, Some(7)));
+        assert!(!private(0o100640, 5, Some(7)) && !private(0o100640, 5, None));
+        assert!(!private(0o100644, 7, Some(7)) && !private(0o100660, 7, Some(7)) && !private(0o100604, 7, Some(7)));
+
+        let dir = folder("private", &[("a.toml", "a", "\"10.88.1.0/24\"")]);
+        let path = format!("{dir}/a.toml");
+        for (mode, good) in [(0o640, true), (0o644, false)] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(Config::load(&path).is_ok(), good, "{mode:o}");
+        }
     }
 
     #[test]
