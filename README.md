@@ -11,7 +11,7 @@ agreement with NetOps and stay.
 | Peers | Every few seconds asks `edge_state` and makes the WireGuard peers match (`/32` each). |
 | Disconnect | Sends a RADIUS Disconnect-Request (UDP 3799) to a router for each session Aether lists. |
 | Figures | Reads each router once a minute (API, port 8728, as `halcyon-read`) — over the tunnel, or at its direct LAN address when NetOps gives one and the tunnel is down (private addresses only). Reports load, temperature, ports and PoE, model/serial/firmware, and per-Wi-Fi-device link rate and data, and has the router ping or ask the devices behind it. Boxes that asked for an address and are not signed-in guests are reported too. |
-| Changes | Makes a change asked for in NetOps as `halcyon-change`, with an undo on the router first. See `netops/docs/edge.md`. |
+| Changes | Makes a change asked for in NetOps as `halcyon-change`, with an undo on the router first; hands the router's own update job its code, and lets a guest who pays pass (`setup`, `pay`, `signin`). See `netops/docs/edge.md`. |
 | State | Reports each router as online through `edge_report` when its tunnel had a handshake in the last 3 minutes, or when it answers at its direct LAN address. |
 
 Safety rules: it changes nothing if Aether's answer is missing or invalid (one bad entry rejects all of it); a login Aether

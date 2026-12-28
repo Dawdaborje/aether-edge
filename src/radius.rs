@@ -11,6 +11,9 @@ pub const ACCOUNTING_RESPONSE: u8 = 5;
 pub const DISCONNECT_REQUEST: u8 = 40;
 pub const DISCONNECT_ACK: u8 = 41;
 pub const DISCONNECT_NAK: u8 = 42;
+/// Change-of-Authorization: new limits for a session that is running.
+pub const COA_REQUEST: u8 = 43;
+pub const COA_ACK: u8 = 44;
 
 pub const USER_NAME: u8 = 1;
 pub const FRAMED_IP: u8 = 8;
@@ -159,9 +162,9 @@ pub fn reply(request: &Packet, code: u8, mut attrs: Vec<(u8, Vec<u8>)>, secret: 
     out
 }
 
-/// A Disconnect-Request for one session.
-pub fn disconnect_request(id: u8, attrs: Vec<(u8, Vec<u8>)>, secret: &[u8]) -> (Vec<u8>, [u8; 16]) {
-    let mut out = encode(&Packet { code: DISCONNECT_REQUEST, id, auth: [0; 16], attrs });
+/// A request about one running session: `DISCONNECT_REQUEST` or `COA_REQUEST`.
+pub fn session_request(code: u8, id: u8, attrs: Vec<(u8, Vec<u8>)>, secret: &[u8]) -> (Vec<u8>, [u8; 16]) {
+    let mut out = encode(&Packet { code, id, auth: [0; 16], attrs });
     let auth = request_authenticator(&out, secret);
     out[4..20].copy_from_slice(&auth);
     (out, auth)
@@ -201,6 +204,10 @@ pub fn reply_attributes(map: &serde_json::Map<String, serde_json::Value>) -> Vec
     if let Some(v) = num("Mikrotik-Total-Limit-Gigawords") {
         out.push(mikrotik(18, &v));
     }
+    // The Hotspot's status page can print this one: `$(radius18)`.
+    if let Some(s) = map.get("Reply-Message").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && s.len() < 200) {
+        out.push((REPLY_MESSAGE, s.as_bytes().to_vec()));
+    }
     out
 }
 
@@ -216,6 +223,11 @@ pub fn disconnect_attributes(map: &serde_json::Map<String, serde_json::Value>) -
         out.push((FRAMED_IP, ip.octets().to_vec()));
     }
     out
+}
+
+/// Did the router take the new limits, or is there no such session any more?
+pub fn limits_are_settled(answer: &Packet) -> bool {
+    answer.code == COA_ACK || answer.number(ERROR_CAUSE) == SESSION_NOT_FOUND
 }
 
 /// Is the guest off? Dropped (ACK), or a NAK saying there is no such session. Any other NAK means still online.
@@ -310,18 +322,31 @@ mod tests {
         assert_eq!(&rate[..4], &14988u32.to_be_bytes());
         assert_eq!(&rate[4..6], &[8, 12]);
         assert_eq!(&rate[6..], b"512k/2000k");
+        assert_eq!(reply_attributes(json!({ "Reply-Message": "ABCD2345" }).as_object().unwrap()), vec![(REPLY_MESSAGE, b"ABCD2345".to_vec())]);
         assert!(reply_attributes(json!({ "Session-Timeout": 5_000_000_000u64 }).as_object().unwrap()).is_empty(), "does not fit 32 bits");
     }
 
     #[test]
     fn a_disconnect_request_is_signed_and_its_ack_checked() {
         let attrs = disconnect_attributes(json!({ "Acct-Session-Id": "81c0001", "User-Name": "ABCD2345" }).as_object().unwrap());
-        let (buf, auth) = disconnect_request(4, attrs, SECRET);
+        let (buf, auth) = session_request(DISCONNECT_REQUEST, 4, attrs, SECRET);
         assert_eq!(parse(&buf).unwrap().code, DISCONNECT_REQUEST);
         assert!(accounting_is_genuine(&buf, SECRET), "same signing rule as accounting");
         let ack = reply(&parse(&buf).unwrap(), DISCONNECT_ACK, vec![], SECRET, false);
         assert!(answer_is_genuine(&ack, &auth, SECRET));
         assert!(!answer_is_genuine(&ack, &auth, b"wrong-secret-123456"));
+    }
+
+    #[test]
+    fn new_limits_name_the_session_and_can_take_a_limit_away() {
+        let map = json!({ "Acct-Session-Id": "81c0001", "Framed-IP-Address": "10.5.50.10", "Mikrotik-Rate-Limit": "0k/0k", "Mikrotik-Total-Limit": 0, "Session-Timeout": 0 });
+        let attrs = [disconnect_attributes(map.as_object().unwrap()), reply_attributes(map.as_object().unwrap())].concat();
+        let (buf, _) = session_request(COA_REQUEST, 4, attrs, SECRET);
+        let sent = parse(&buf).unwrap();
+        assert!(sent.code == 43 && accounting_is_genuine(&buf, SECRET));
+        assert!(sent.attrs.contains(&(SESSION_TIMEOUT, vec![0; 4])) && sent.attrs.contains(&mikrotik(17, &[0; 4])) && sent.attrs.contains(&(FRAMED_IP, vec![10, 5, 50, 10])));
+        let answer = |code, cause: u32| Packet { code, id: 1, auth: [0; 16], attrs: vec![(ERROR_CAUSE, cause.to_be_bytes().to_vec())] };
+        assert!(limits_are_settled(&answer(COA_ACK, 0)) && limits_are_settled(&answer(45, 503)) && !limits_are_settled(&answer(45, 406)));
     }
 
     #[test]

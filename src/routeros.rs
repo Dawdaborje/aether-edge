@@ -254,12 +254,36 @@ fn radio_rows<S: Read + Write>(api: &mut Api<S>) -> Option<(&'static str, &'stat
     [("wifi", "configuration.ssid"), ("wireless", "ssid")].into_iter().find_map(|(menu, key)| api.call(&[&format!("/interface/{menu}/print")]).ok().map(|rows| (menu, key, rows)))
 }
 
-/// A change an administrator asked for in NetOps.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Kind {
+    #[default]
+    Wifi,
+    Restart,
+    /// A box of the owner, by MAC address in `item`, passes the sign-in page (`on`) or no longer.
+    Pass,
+    /// The router fetches its newest setup and runs it; `ssid` is the one-time code.
+    Setup,
+    /// The phone in `item` is paying: its internet check passes for five minutes.
+    Pay,
+    /// The phone in `item` has paid: it goes online with the voucher in `ssid`.
+    SignIn,
+}
+
+impl Kind {
+    pub fn named(name: &str) -> Option<Kind> {
+        Some(match name { "wifi" => Kind::Wifi, "restart" => Kind::Restart, "pass" => Kind::Pass, "setup" => Kind::Setup, "pay" => Kind::Pay, "signin" => Kind::SignIn, _ => return None })
+    }
+
+    /// For one guest who is waiting: done beside whatever else is being changed there.
+    pub fn for_a_guest(self) -> bool {
+        matches!(self, Kind::Pay | Kind::SignIn)
+    }
+}
+
+/// A change an administrator asked for in NetOps, or one a guest who pays needs.
 #[derive(Clone, Debug, Default)]
 pub struct Change {
-    pub restart: bool,
-    /// A box of the owner, by MAC address in `item`, passes the sign-in page (`on`) or no longer.
-    pub pass: bool,
+    pub kind: Kind,
     pub item: String,
     pub ssid: String,
     pub on: bool,
@@ -271,22 +295,80 @@ fn quoted(text: &str) -> String {
     text.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("\\{b:02X}") }).collect()
 }
 
+const UPDATE: &str = "halcyon-update";
+
+fn id_of(row: &Row) -> String {
+    format!("=.id={}", row.get(".id").map_or("", String::as_str))
+}
+
+/// Leaves the one-time code for the job that the setup put on the router, and reads there how it ended. The job looks every 10 seconds.
+fn update<S: Read + Write>(connect: &dyn Fn() -> Result<Api<S>, String>, mut api: Api<S>, code: &str, pause: Duration) -> Result<(&'static str, String), String> {
+    let list = format!("?list={UPDATE}");
+    if api.call(&["/system/scheduler/print", &format!("?name={UPDATE}")])?.is_empty() {
+        return Ok(("failed", "Nothing was changed: this router has no update job yet. Copy its setup line and paste it there once.".into()));
+    }
+    for old in api.call(&["/ip/firewall/address-list/print", &list])? {
+        api.call(&["/ip/firewall/address-list/remove", &id_of(&old)])?;
+    }
+    api.call(&["/ip/firewall/address-list/add", &format!("=list={UPDATE}"), "=address=10.88.0.1", &format!("=comment={code}"), "=timeout=10m"])?;
+    for _ in 0..25 {
+        std::thread::sleep(pause);
+        let row = connect().and_then(|mut api| {
+            let row = api.call(&["/ip/firewall/address-list/print", &list])?.into_iter().next();
+            if let Some(r) = row.as_ref().filter(|r| r.get("comment").is_some_and(|c| c != code && c != "running")) {
+                let _ = api.call(&["/ip/firewall/address-list/remove", &id_of(r)]);
+            }
+            Ok(row)
+        });
+        match row.ok().flatten().and_then(|r| r.get("comment").cloned()) {
+            Some(end) if end == "done" => return Ok(("kept", String::new())),
+            Some(end) if end != code && end != "running" => return Ok(("failed", format!("The router stopped part of the way: {}", end.trim_start_matches("failed: ")))),
+            _ => {}
+        }
+    }
+    Ok(("failed", "The router did not say how it ended. Look at its log, then send it again.".into()))
+}
+
+/// What a guest who pays needs, done at once and without an undo: it ends by itself.
+fn for_guest<S: Read + Write>(api: &mut Api<S>, c: &Change) -> Result<(&'static str, String), String> {
+    let host = api.call(&["/ip/hotspot/host/print", &format!("?mac-address={}", c.item)])?;
+    let Some(ip) = host.first().and_then(|h| h.get("address")) else { return Ok(("failed", "that phone is not on the Wi-Fi any more".into())) };
+    let done = if c.kind == Kind::Pay {
+        // Anew each time: a second try gets its full five minutes.
+        for old in api.call(&["/ip/firewall/address-list/print", "?list=halcyon-paying", &format!("?address={ip}")])? {
+            let _ = api.call(&["/ip/firewall/address-list/remove", &id_of(&old)]);
+        }
+        api.call(&["/ip/firewall/address-list/add", "=list=halcyon-paying", &format!("=address={ip}"), "=timeout=5m"])
+    } else if api.call(&["/ip/hotspot/active/print", &format!("?mac-address={}", c.item)])?.is_empty() {
+        api.call(&["/ip/hotspot/active/login", &format!("=user={}", c.ssid), &format!("=password={}", c.ssid), &format!("=mac-address={}", c.item), &format!("=ip={ip}")])
+    } else {
+        Ok(vec![])
+    };
+    Ok(match done { Ok(_) => ("kept", String::new()), Err(why) => ("failed", why) })
+}
+
 /// Makes one change. The undo is on the router before the change is, and goes only after the server has come back and seen the
 /// new value; so whatever breaks in between, the router puts the old value back itself. `Err`: nothing was done, try again.
 pub fn change<S: Read + Write>(connect: &dyn Fn() -> Result<Api<S>, String>, c: &Change, pause: Duration) -> Result<(&'static str, String), String> {
     let mut api = connect()?;
+    if c.kind.for_a_guest() {
+        return for_guest(&mut api, c);
+    }
     if !api.call(&["/system/scheduler/print", &format!("?name={UNDO}")])?.is_empty() {
         return Err("an earlier change is still being undone".into());
     }
     let failed = |why: String| Ok(("failed", format!("Nothing was changed: {why}")));
-    if c.restart {
+    if c.kind == Kind::Setup {
+        return update(connect, api, &c.ssid, pause);
+    }
+    if c.kind == Kind::Restart {
         // A restarting router says nothing more; one that refused still answers.
         return match api.call(&["/system/reboot"]) {
             Err(why) if api.call(&["/system/identity/print"]).is_ok() => failed(why),
             _ => Ok(("kept", "It is restarting.".into())),
         };
     }
-    if c.pass {
+    if c.kind == Kind::Pass {
         let binding = api.call(&["/ip/hotspot/ip-binding/print", &format!("?mac-address={}", c.item)])?;
         let done = match (binding.first(), c.on) {
             (None, true) => api.call(&["/ip/hotspot/ip-binding/add", &format!("=mac-address={}", c.item), "=type=bypassed", "=comment=halcyon"]),
@@ -584,7 +666,7 @@ mod tests {
 
     #[test]
     fn a_box_passes_the_wall_once() {
-        let c = Change { pass: true, item: "AA:BB:CC:DD:EE:01".into(), on: true, ..Default::default() };
+        let c = Change { kind: Kind::Pass, item: "AA:BB:CC:DD:EE:01".into(), on: true, ..Default::default() };
         let (result, sent) = try_change(&c, &[&[DONE, DONE, DONE]]);
         assert_eq!(result.unwrap().0, "kept");
         assert!(sent[0].contains("/ip/hotspot/ip-binding/add") && sent[0].contains("=mac-address=AA:BB:CC:DD:EE:01"));
@@ -594,8 +676,42 @@ mod tests {
     }
 
     #[test]
+    fn a_router_updates_itself_and_says_how_it_went() {
+        let c = Change { kind: Kind::Setup, ssid: "CODE".into(), ..Default::default() };
+        let running: &[&str] = &["!re", "=.id=*7", "=comment=running"];
+        let end = |word: &'static str| -> Vec<&'static str> { vec!["!re", "=.id=*7", word] };
+        let start: &[&[&str]] = &[DONE, JOB, DONE, DONE, DONE];
+        let good = end("=comment=done");
+        let (result, sent) = try_change(&c, &[start, &[running, DONE], &[&good, DONE, DONE]]);
+        assert_eq!(result.unwrap().0, "kept");
+        assert!(sent[0].contains("=comment=CODE"));
+        assert!(sent[2].contains("/ip/firewall/address-list/remove"));
+        let bad = end("=comment=failed: no such item");
+        let (state, note) = try_change(&c, &[start, &[&bad, DONE, DONE]]).0.unwrap();
+        assert!(state == "failed" && note.ends_with("no such item"), "{note}");
+        let (state, note) = try_change(&c, &[&[DONE, DONE]]).0.unwrap();
+        assert!(state == "failed" && note.contains("paste it there once"), "set up before there was a job");
+        assert_eq!(try_change(&c, &[start]).0.unwrap().0, "failed", "it never came back");
+    }
+
+    #[test]
+    fn a_guest_pays_and_goes_online() {
+        let host: &[&str] = &["!re", "=.id=*1", "=address=10.5.50.20"];
+        let c = Change { kind: Kind::Pay, item: "AA:BB:CC:DD:EE:01".into(), ..Default::default() };
+        let (result, sent) = try_change(&c, &[&[host, DONE, DONE, DONE]]);
+        assert_eq!(result.unwrap().0, "kept");
+        assert!(sent[0].contains("=list=halcyon-paying") && sent[0].contains("=address=10.5.50.20") && sent[0].contains("=timeout=5m"));
+        let c = Change { kind: Kind::SignIn, ssid: "ABCD2345".into(), ..c };
+        let (_, sent) = try_change(&c, &[&[host, DONE, DONE, DONE]]);
+        assert!(sent[0].contains("/ip/hotspot/active/login") && sent[0].contains("=user=ABCD2345") && sent[0].contains("=ip=10.5.50.20"));
+        let (result, sent) = try_change(&c, &[&[host, DONE, host, DONE]]);
+        assert!(result.unwrap().0 == "kept" && !sent[0].contains("active/login"), "online already");
+        assert_eq!(try_change(&c, &[&[DONE]]).0.unwrap().0, "failed", "it has left");
+    }
+
+    #[test]
     fn a_restart_that_is_refused_is_not_called_done() {
-        let c = Change { restart: true, ..Default::default() };
+        let c = Change { kind: Kind::Restart, ..Default::default() };
         assert_eq!(try_change(&c, &[&[DONE]]).0.unwrap().0, "kept", "silence means it is restarting");
         let trap: &[&str] = &["!trap", "=message=not enough permissions"];
         assert_eq!(try_change(&c, &[&[DONE, trap, DONE, DONE]]).0.unwrap().0, "failed");

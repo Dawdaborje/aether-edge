@@ -415,6 +415,19 @@ fn client_round(c: &Arc<Client>, want: &[wg::Desired], state: &Value, peers: &[w
             done.push(session.to_string());
         }
     }
+    let mut updated = vec![];
+    for d in state["updates"].as_array().into_iter().flatten().take(50) {
+        let (Some(session), Some(host)) = (d["session"].as_str(), d["packet"]["host"].as_str().and_then(|h| h.parse::<IpAddr>().ok())) else { continue };
+        let (Some(secret), Some(attrs)) = (table.get(&host), d["packet"]["attributes"].as_object()) else { continue };
+        let attrs = [radius::disconnect_attributes(attrs), radius::reply_attributes(attrs)].concat();
+        // Any answer ends it: a session that is gone gets its limits at the next sign-in, and a refusal would only be repeated.
+        if let Some(answer) = about_session(radius::COA_REQUEST, &c.cfg.listen_ip, host, secret, attrs) {
+            if !radius::limits_are_settled(&answer) {
+                eprintln!("aether-edge: {host} refused new limits for a guest (error {})", answer.number(radius::ERROR_CAUSE));
+            }
+            updated.push(session.to_string());
+        }
+    }
 
     let routers: Vec<Value> = want.iter().map(|d| {
         let handshake = peers.iter().find(|p| p.key == d.public_key).map(|p| p.handshake).unwrap_or(0);
@@ -425,23 +438,23 @@ fn client_round(c: &Arc<Client>, want: &[wg::Desired], state: &Value, peers: &[w
             .and_then(|r| r["address"].as_str()).and_then(direct_address).is_some_and(reachable);
         json!({ "tunnel_ip": d.tunnel_ip, "online": on_tunnel || direct })
     }).collect();
-    c.aether.edge_report(&json!({ "routers": routers, "disconnected": done, "changes": changed })).map(|_| ())
+    c.aether.edge_report(&json!({ "routers": routers, "disconnected": done, "updated": updated, "changes": changed })).map(|_| ())
 }
 
-/// Starts what was asked for, one change at a time per router, each in its own thread. Gives the results to report.
+/// Starts what was asked for, one change at a time per router (guests who pay do not wait for it), each in its own thread. Gives the results to report.
 fn start_changes(c: &Arc<Client>, state: &Value, table: &HashMap<IpAddr, String>) -> Vec<Value> {
     let asked: Vec<&Value> = state["changes"].as_array().into_iter().flatten().collect();
     let mut known = c.changes.lock().unwrap_or_else(|e| e.into_inner());
     known.retain(|id, (_, result)| result.is_none() || asked.iter().any(|a| a["id"] == id.as_str()));
     for a in asked {
         let (Some(id), Some(ip), Some(password)) = (a["id"].as_str(), a["tunnel_ip"].as_str().and_then(|ip| ip.parse::<IpAddr>().ok()), a["password"].as_str()) else { continue };
-        let kind = a["kind"].as_str().unwrap_or("");
-        let busy = known.contains_key(id) || known.values().any(|(at, result)| *at == ip && result.is_none());
-        if busy || !table.contains_key(&ip) || !["wifi", "restart", "pass"].contains(&kind) {
+        let Some(kind) = routeros::Kind::named(a["kind"].as_str().unwrap_or("")) else { continue };
+        let busy = known.contains_key(id) || (!kind.for_a_guest() && known.values().any(|(at, result)| *at == ip && result.is_none()));
+        if busy || !table.contains_key(&ip) {
             continue;
         }
         let word = |k: &str| a[k].as_str().unwrap_or("").to_string();
-        let what = routeros::Change { restart: kind == "restart", pass: kind == "pass", item: word("item"), ssid: word("ssid"), on: a["on"] == true };
+        let what = routeros::Change { kind, item: word("item"), ssid: word("ssid"), on: a["on"] == true };
         known.insert(id.to_string(), (ip, None));
         let (c, id, password) = (c.clone(), id.to_string(), password.to_string());
         std::thread::spawn(move || {
@@ -463,25 +476,25 @@ fn disconnect(from: &str, router: IpAddr, secret: &str, attrs: Vec<(u8, Vec<u8>)
     if attrs.is_empty() {
         return true; // nothing identifies a session; do not retry forever
     }
-    let (buf, auth) = radius::disconnect_request(NEXT_ID.fetch_add(1, Ordering::SeqCst), attrs, secret.as_bytes());
-    let Ok(socket) = UdpSocket::bind(format!("{from}:0")) else { return false };
-    let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
-    if socket.send_to(&buf, SocketAddr::new(router, DISCONNECT_PORT)).is_err() {
-        return false;
-    }
-    let mut answer = [0u8; 4096];
-    match socket.recv_from(&mut answer) {
-        Ok((n, src)) if src.ip() == router && radius::answer_is_genuine(&answer[..n], &auth, secret.as_bytes()) => {
-            radius::parse(&answer[..n]).is_some_and(|p| {
-                let off = radius::guest_is_off(&p);
-                if !off {
-                    eprintln!("aether-edge: {router} refused to disconnect a guest (error {}), trying again", p.number(radius::ERROR_CAUSE));
-                }
-                off
-            })
+    about_session(radius::DISCONNECT_REQUEST, from, router, secret, attrs).is_some_and(|p| {
+        let off = radius::guest_is_off(&p);
+        if !off {
+            eprintln!("aether-edge: {router} refused to disconnect a guest (error {}), trying again", p.number(radius::ERROR_CAUSE));
         }
-        _ => false,
-    }
+        off
+    })
+}
+
+/// Ask a router something about a running session. Its genuine answer, or `None`.
+fn about_session(code: u8, from: &str, router: IpAddr, secret: &str, attrs: Vec<(u8, Vec<u8>)>) -> Option<radius::Packet> {
+    let (buf, auth) = radius::session_request(code, NEXT_ID.fetch_add(1, Ordering::SeqCst), attrs, secret.as_bytes());
+    let socket = UdpSocket::bind(format!("{from}:0")).ok()?;
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
+    socket.send_to(&buf, SocketAddr::new(router, DISCONNECT_PORT)).ok()?;
+    let mut answer = [0u8; 4096];
+    let (n, src) = socket.recv_from(&mut answer).ok()?;
+    let genuine = src.ip() == router && radius::answer_is_genuine(&answer[..n], &auth, secret.as_bytes());
+    genuine.then(|| radius::parse(&answer[..n])).flatten()
 }
 
 #[cfg(test)]
