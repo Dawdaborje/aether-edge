@@ -459,22 +459,31 @@ pub fn devices<S: Read + Write>(api: &mut Api<S>, probes: &[Probe], own: &[Strin
             up = closed;
         }
         let mut snmp = Map::new();
+        let mut word = p.community.as_str();
         if up && !p.community.is_empty() {
-            for oid in p.oids.iter().take(40) {
-                let asked = api.call(&["/tool/snmp-get", &format!("=address={address}"), &format!("=community={}", p.community), &format!("=oid={oid}")]);
-                if let Some(value) = asked.ok().and_then(|rows| rows.into_iter().find_map(|mut r| r.remove("value"))) {
-                    snmp.insert(oid.clone(), json!(value));
-                }
-                // Every SNMP device answers the first question. With a wrong word the router waits seconds for each one.
-                if snmp.is_empty() {
+            // Its own word first, then the one boxes leave the factory with: many have SNMP on and nobody typed ours.
+            let words = [p.community.as_str(), "public"];
+            for community in &words[(p.community == "public") as usize..] {
+                if !snmp.is_empty() {
                     break;
+                }
+                word = community;
+                for oid in p.oids.iter().take(40) {
+                    let asked = api.call(&["/tool/snmp-get", &format!("=address={address}"), &format!("=community={community}"), &format!("=oid={oid}")]);
+                    if let Some(value) = asked.ok().and_then(|rows| rows.into_iter().find_map(|mut r| r.remove("value"))) {
+                        snmp.insert(oid.clone(), json!(value));
+                    }
+                    // Every SNMP device answers the first question. With a wrong word the router waits seconds for each one.
+                    if snmp.is_empty() {
+                        break;
+                    }
                 }
             }
         }
         // Only a device that answered: a silent one would be waited for once per question.
         if !snmp.is_empty() {
-            for oid in p.lists.iter().take(6) {
-                if let Ok(rows) = api.call(&["/tool/snmp-walk", &format!("=address={address}"), &format!("=community={}", p.community), &format!("=oid={oid}")]) {
+            for oid in p.lists.iter().take(12) {
+                if let Ok(rows) = api.call(&["/tool/snmp-walk", &format!("=address={address}"), &format!("=community={word}"), &format!("=oid={oid}")]) {
                     // A walk may run on into the next column. An empty cell keeps its place, so that columns match row by row.
                     let inside = |r: &Row| r.get("oid").is_none_or(|o| o.trim_start_matches('.').starts_with(&format!("{oid}.")));
                     let values: Vec<String> = rows.into_iter().filter(inside).map(|mut r| r.remove("value").unwrap_or_default()).take(500).collect();
@@ -482,7 +491,11 @@ pub fn devices<S: Read + Write>(api: &mut Api<S>, probes: &[Probe], own: &[Strin
                 }
             }
         }
-        answers.push(json!({ "id": p.id, "up": up, "closed": closed, "address": address, "snmp": snmp }));
+        let mut answer = json!({ "id": p.id, "up": up, "closed": closed, "address": address, "snmp": snmp });
+        if word != p.community && !answer["snmp"].as_object().is_none_or(Map::is_empty) {
+            answer["word"] = json!(word);
+        }
+        answers.push(answer);
     }
     let mut seen: Vec<Value> = api.call(&["/ip/neighbor/print"]).unwrap_or_default().iter().filter(|n| n.get("mac-address").is_none_or(|m| !is_own(m))).take(100).map(|n| json!({
         "mac": n.get("mac-address"), "address": n.get("address"), "name": n.get("identity"), "platform": n.get("platform"), "board": n.get("board"), "port": n.get("mac-address").and_then(|m| port_of(m)).or_else(|| n.get("interface").cloned()),
@@ -500,13 +513,30 @@ pub fn devices<S: Read + Write>(api: &mut Api<S>, probes: &[Probe], own: &[Strin
     let places: HashMap<&str, String> = probes.iter().filter(|p| !p.mac.is_empty()).filter_map(|p| Some((p.mac.as_str(), port_of(&p.mac)?))).collect();
     // Boxes that do not announce themselves still asked for an address. Signed-in guests are left out.
     let guests: Vec<String> = api.call(&["/ip/hotspot/active/print"]).unwrap_or_default().iter().filter_map(|g| g.get("mac-address").map(|m| m.to_uppercase())).collect();
-    for l in api.call(&["/ip/dhcp-server/lease/print", "?status=bound"]).unwrap_or_default() {
+    let leases = api.call(&["/ip/dhcp-server/lease/print", "?status=bound"]).unwrap_or_default();
+    for l in &leases {
         let Some(mac) = l.get("mac-address").map(|m| m.to_uppercase()) else { continue };
         let known = is_own(&mac) || guests.contains(&mac) || seen.iter().any(|s| s["mac"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(&mac)));
         if !known && seen.len() < 150 {
             seen.push(json!({ "mac": mac, "address": l.get("address"), "name": l.get("host-name"), "platform": "", "board": "", "port": port_of(&mac).or_else(|| l.get("server").cloned()) }));
         }
     }
+    let leased = |mac: &str| leases.iter().find(|l| l.get("mac-address").is_some_and(|m| m.eq_ignore_ascii_case(mac)));
+    // A home router with its cable in a LAN port, or a box with a fixed address, never asks for one. The bridge still sees it.
+    // The radios of a known box have its address but for the first or the last pair.
+    let radio = |mac: &str| boxes.iter().any(|b| b.get(3..14).is_some() && b.get(3..14) == mac.get(3..14));
+    for (mac, port) in &hosts {
+        let known = guests.contains(mac) || leased(mac).is_some() || radio(mac) || seen.iter().any(|s| s["mac"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(mac)));
+        if !known && seen.len() < 150 {
+            let address = arp.iter().find(|a| a.get("mac-address").is_some_and(|m| m.eq_ignore_ascii_case(mac))).and_then(|a| a.get("address"));
+            seen.push(json!({ "mac": mac, "address": address, "name": null, "platform": "", "board": "", "port": port, "quiet": true }));
+        }
+    }
+    // Who is signed in, and at which port: a home router that a guest signed in through is among them.
+    let signed_in: Vec<Value> = guests.iter().take(500).map(|mac| {
+        let lease = leased(mac);
+        json!({ "mac": mac, "address": lease.and_then(|l| l.get("address")), "name": lease.and_then(|l| l.get("host-name")), "port": port_of(mac) })
+    }).collect();
     // One MAC address holding several guest addresses is an extender that hides the phones behind it.
     let mut per_mac: HashMap<String, usize> = HashMap::new();
     for h in api.call(&["/ip/hotspot/host/print"]).unwrap_or_default() {
@@ -515,7 +545,23 @@ pub fn devices<S: Read + Write>(api: &mut Api<S>, probes: &[Probe], own: &[Strin
         }
     }
     let shared: Vec<&String> = per_mac.iter().filter(|(_, n)| **n > 1).map(|(mac, _)| mac).collect();
-    Ok(json!({ "answers": answers, "seen": seen, "shared": shared, "places": places, "people": people }))
+    // Where the internet comes from now, whichever port that is: `address%interface` of each default route in use.
+    for r in api.call(&["/ip/route/print", "?dst-address=0.0.0.0/0", "?active=true"]).unwrap_or_default() {
+        let Some((gateway, interface)) = r.get("immediate-gw").and_then(|g| g.split_once('%')) else { continue };
+        for s in seen.iter_mut() {
+            if s["port"].as_str().is_some_and(|p| p.split(',').any(|p| p == interface)) {
+                s["uplink"] = json!(true);
+            }
+        }
+        let mac = arp.iter().find(|a| a.get("address").is_some_and(|a| a == gateway)).and_then(|a| a.get("mac-address"));
+        if let Some(mac) = mac {
+            match seen.iter_mut().find(|s| s["mac"].as_str().is_some_and(|m| m.eq_ignore_ascii_case(mac))) {
+                Some(s) => s["gateway"] = json!(true),
+                None => seen.push(json!({ "mac": mac, "address": gateway, "name": null, "platform": "", "board": "", "port": interface, "uplink": true, "gateway": true })),
+            }
+        }
+    }
+    Ok(json!({ "answers": answers, "seen": seen, "signed_in": signed_in, "shared": shared, "places": places, "people": people }))
 }
 
 #[cfg(test)]
@@ -724,7 +770,36 @@ mod tests {
         let v = devices(&mut api, &[probe], &[]).unwrap();
         assert_eq!((&v["answers"][0]["up"], &v["answers"][0]["snmp"]), (&json!(true), &json!({})));
         let sent = String::from_utf8_lossy(&api.stream.sent).to_string();
-        assert_eq!((sent.matches("/tool/snmp-get").count(), sent.matches("/tool/snmp-walk").count()), (1, 0));
+        assert_eq!((sent.matches("/tool/snmp-get").count(), sent.matches("/tool/snmp-walk").count()), (2, 0), "its own word once, the factory's once");
+    }
+
+    #[test]
+    fn a_box_that_still_has_the_factory_word_is_read_with_it() {
+        let probe = Probe { id: "a".into(), address: "10.5.50.20".into(), community: "ours".into(), oids: vec!["1.1".into()], lists: vec!["1.9".into()], ..Default::default() };
+        let mut api = fake(&[&["!done"], &["!done"], &["!re", "=received=1"], &["!done"], &["!done"], &["!re", "=value=Lobby"], &["!done"], &["!re", "=oid=1.9.1", "=value=phone"], &["!done"]]);
+        let v = devices(&mut api, &[probe], &[]).unwrap();
+        assert_eq!((&v["answers"][0]["snmp"], &v["answers"][0]["word"]), (&json!({ "1.1": "Lobby", "1.9": ["phone"] }), &json!("public")));
+        assert_eq!(String::from_utf8_lossy(&api.stream.sent).matches("=community=public").count(), 2);
+    }
+
+    #[test]
+    fn boxes_in_router_mode_and_the_internet_side_are_seen() {
+        let mut api = fake(&[
+            &["!re", "=address=192.168.0.1", "=mac-address=0C:00:00:00:00:01", "=interface=wan2"], &["!done"],
+            &["!re", "=mac-address=50:C7:BF:00:00:01", "=on-interface=ether3"], // its cable is in a LAN port: no address asked for
+            &["!re", "=mac-address=C8:3A:35:00:00:02", "=on-interface=ether4"], // a guest signed in through it
+            &["!re", "=mac-address=EE:74:D7:E1:F0:81", "=on-interface=ether6"], // a radio of the access point below
+            &["!done"],
+            &["!re", "=identity=ap", "=mac-address=EC:74:D7:E1:F0:80", "=interface=ether6"], &["!re", "=identity=up", "=mac-address=04:F4:1C:00:00:01", "=interface=ether10,wan2"], &["!done"],
+            &["!re", "=mac-address=C8:3A:35:00:00:02"], &["!done"],
+            &["!re", "=mac-address=C8:3A:35:00:00:02", "=host-name=Tenda", "=address=10.5.50.7"], &["!done"],
+            &["!done"],
+            &["!re", "=immediate-gw=192.168.0.1%wan2"], &["!done"],
+        ]);
+        let v = devices(&mut api, &[], &[]).unwrap();
+        let seen: Vec<_> = v["seen"].as_array().unwrap().iter().map(|s| (s["mac"].as_str().unwrap(), s["quiet"] == true, s["uplink"] == true, s["gateway"] == true)).collect();
+        assert_eq!(seen, [("EC:74:D7:E1:F0:80", false, false, false), ("04:F4:1C:00:00:01", false, true, false), ("50:C7:BF:00:00:01", true, false, false), ("0C:00:00:00:00:01", false, true, true)]);
+        assert_eq!(v["signed_in"], json!([{ "mac": "C8:3A:35:00:00:02", "address": "10.5.50.7", "name": "Tenda", "port": "ether4" }]));
     }
 
     #[test]
