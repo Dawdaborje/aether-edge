@@ -13,8 +13,8 @@ Restart=always
 RestartSec=3
 StateDirectory=aether-edge
 # Only what it needs: its tunnel and the firewall around it. Both stay up when it stops; --down takes them away.
-AmbientCapabilities=CAP_NET_ADMIN
-CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

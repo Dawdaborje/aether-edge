@@ -16,7 +16,7 @@ agreement with NetOps and stay.
 
 Safety rules: it changes nothing if Aether's answer is missing or invalid (one bad entry rejects all of it); a login Aether
 cannot answer is rejected; accounting Aether cannot take is kept in `state_dir/acct-queue.jsonl` and replayed in order;
-`aether_url` must be on this machine or in the private tunnel; the config file must not be readable by others; it needs only `CAP_NET_ADMIN`.
+`aether_url` must be on this machine or in the private tunnel; the config file must not be readable by others; it needs only `CAP_NET_ADMIN`, and `CAP_NET_RAW` to hear the pings by which it finds the provider of each internet line (without it those lines have no name).
 
 ## Try it on one computer
 

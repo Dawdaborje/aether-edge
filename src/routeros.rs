@@ -117,7 +117,7 @@ impl<S: Read + Write> Api<S> {
     }
 }
 
-fn number(row: &Row, key: &str) -> Option<f64> {
+pub fn number(row: &Row, key: &str) -> Option<f64> {
     row.get(key)?.trim().parse().ok()
 }
 

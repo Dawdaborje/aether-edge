@@ -3,6 +3,7 @@
 
 mod aether;
 mod config;
+mod lines;
 mod radius;
 mod routeros;
 mod server;
@@ -178,6 +179,10 @@ fn main() {
         let all = all.clone();
         std::thread::spawn(move || watch_health(&all, every));
     }
+    {
+        let all = all.clone();
+        std::thread::spawn(move || watch_lines(&all));
+    }
 
     let mut said = wrong;
     let mut last_error = String::new();
@@ -340,6 +345,51 @@ fn watch_health(all: &All, every: Duration) {
             }
         }
         std::thread::sleep(every);
+    }
+}
+
+/// Once a minute: what is lost on each router's internet lines and on the way to its devices. Apart from `watch_health`, because it takes long.
+fn watch_lines(all: &All) {
+    let ear = &lines::Ear::open();
+    let known = Mutex::new(lines::Providers::new());
+    let said = Mutex::new(String::new());
+    let mut turn = 0;
+    loop {
+        let started = Instant::now();
+        let clients = everyone(all);
+        let targets: Vec<(Arc<Client>, Target)> = clients.iter().flat_map(|c| c.targets.read().map(|t| t.clone()).unwrap_or_default().into_iter().map(|t| (c.clone(), t))).collect();
+        for group in targets.chunks(READ_AT_ONCE) {
+            std::thread::scope(|scope| {
+                for (c, t) in group {
+                    let (known, said) = (&known, &said);
+                    scope.spawn(move || {
+                        let measured = routeros::Api::login(t.ip, routeros::READ_USER, &t.password).and_then(|mut api| {
+                            let mut mine = known.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            let mut out = lines::lines(&mut api, t.id, ear, &mut mine)?;
+                            known.lock().unwrap_or_else(|e| e.into_inner()).extend(mine.into_iter().filter(|((router, _), _)| *router == t.id));
+                            out["tunnel_ip"] = json!(t.id.to_string());
+                            let mut parts = vec![out];
+                            // Many devices at once would be too much work for one report.
+                            parts.extend(lines::devices(&mut api, &t.probes, turn).chunks(40).map(|d| json!({ "tunnel_ip": t.id.to_string(), "devices": d })));
+                            Ok(parts)
+                        });
+                        // A router that cannot be reached is already told of by `watch_health`.
+                        for out in measured.unwrap_or_default() {
+                            if let Err(e) = c.aether.edge_report(&json!({ "loss": [out] })) {
+                                let e = format!("{}: loss on the lines: {e}", c.cfg.organization);
+                                let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
+                                if *said != e {
+                                    eprintln!("aether-edge: {e}");
+                                    *said = e;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        turn += 1;
+        std::thread::sleep(HEALTH_EVERY.saturating_sub(started.elapsed()).max(Duration::from_secs(5)));
     }
 }
 
