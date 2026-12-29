@@ -539,7 +539,8 @@ pub fn devices<S: Read + Write>(api: &mut Api<S>, probes: &[Probe], own: &[Strin
     }).collect();
     // One MAC address holding several guest addresses is an extender that hides the phones behind it.
     let mut per_mac: HashMap<String, usize> = HashMap::new();
-    for h in api.call(&["/ip/hotspot/host/print"]).unwrap_or_default() {
+    let on_hotspot = api.call(&["/ip/hotspot/host/print"]).unwrap_or_default();
+    for h in &on_hotspot {
         if let Some(mac) = h.get("mac-address") {
             *per_mac.entry(mac.to_uppercase()).or_default() += 1;
         }
@@ -561,7 +562,12 @@ pub fn devices<S: Read + Write>(api: &mut Api<S>, probes: &[Probe], own: &[Strin
             }
         }
     }
-    Ok(json!({ "answers": answers, "seen": seen, "signed_in": signed_in, "shared": shared, "places": places, "people": people }))
+    // Addresses the router caught passing on other devices' traffic (`microtik` 0.15.0 makes the rule): a box in router mode, or a phone's own hotspot.
+    let caught = api.call(&["/ip/firewall/address-list/print", "?list=halcyon-behind"]).unwrap_or_default();
+    let hidden: HashSet<String> = caught.iter().filter_map(|c| c.get("address")).filter_map(|address| {
+        on_hotspot.iter().chain(&arp).find(|h| h.get("address") == Some(address)).and_then(|h| h.get("mac-address")).map(|m| m.to_uppercase())
+    }).collect();
+    Ok(json!({ "answers": answers, "seen": seen, "signed_in": signed_in, "shared": shared, "hidden": hidden, "places": places, "people": people }))
 }
 
 #[cfg(test)]
@@ -795,8 +801,10 @@ mod tests {
             &["!re", "=mac-address=C8:3A:35:00:00:02", "=host-name=Tenda", "=address=10.5.50.7"], &["!done"],
             &["!done"],
             &["!re", "=immediate-gw=192.168.0.1%wan2"], &["!done"],
+            &["!re", "=list=halcyon-behind", "=address=192.168.0.1"], &["!re", "=list=halcyon-behind", "=address=10.5.50.99"], &["!done"], // the second one has left
         ]);
         let v = devices(&mut api, &[], &[]).unwrap();
+        assert_eq!(v["hidden"], json!(["0C:00:00:00:00:01"]));
         let seen: Vec<_> = v["seen"].as_array().unwrap().iter().map(|s| (s["mac"].as_str().unwrap(), s["quiet"] == true, s["uplink"] == true, s["gateway"] == true)).collect();
         assert_eq!(seen, [("EC:74:D7:E1:F0:80", false, false, false), ("04:F4:1C:00:00:01", false, true, false), ("50:C7:BF:00:00:01", true, false, false), ("0C:00:00:00:00:01", false, true, true)]);
         assert_eq!(v["signed_in"], json!([{ "mac": "C8:3A:35:00:00:02", "address": "10.5.50.7", "name": "Tenda", "port": "ether4" }]));
