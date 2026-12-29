@@ -10,7 +10,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EDGE = os.path.join(HERE, "..", "target", "release", "aether-edge")
 PROJECT = os.environ["HALCYON_PROJECT"]
 PW = os.environ["HALCYON_ADMIN_PASSWORD"]
-B = "http://127.0.0.1:7910"
+B = "http://127.0.0.1:7890"
 ORG = "main"
 SERVER_IP = "10.88.0.1"
 RUN = str(int(time.time()))
@@ -32,7 +32,11 @@ opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 
 def api(method, path, body=None, headers=None):
     token = next((c.value for c in jar if c.name == "aether_csrf"), "")
+    # cookiejar won't resend cookies to a bare IP host, so send them explicitly (keeps CSRF + session)
+    cookie = "; ".join(f"{c.name}={c.value}" for c in jar)
     h = {"content-type": "application/json", "Origin": B, "X-CSRF-Token": token, **(headers or {})}
+    if cookie:
+        h["Cookie"] = cookie
     r = urllib.request.Request(B + path, method=method, data=None if body is None else json.dumps(body).encode(), headers=h)
     try:
         x = opener.open(r, timeout=30)
@@ -73,7 +77,7 @@ try:
     server_key = subprocess.run(f"wg pubkey < {key_file}", shell=True, capture_output=True, text=True).stdout.strip()
     router_key = subprocess.run("wg genkey | wg pubkey", shell=True, capture_output=True, text=True).stdout.strip()
 
-    aether = subprocess.Popen(["aether", "-c", "aether.toml", "--serve"], cwd=PROJECT, stdout=open("/tmp/lab-aether.log", "w"), stderr=subprocess.STDOUT)
+    aether = subprocess.Popen(["aether", "-c", "aether.toml", "--serve", "-l", "info"], cwd=PROJECT, stdout=open("/tmp/lab-aether.log", "w"), stderr=subprocess.STDOUT)
     procs.append(aether)
     wait_for("Aether", lambda: api("GET", "/api/auth/me")[0] in (200, 401))
     status, _ = api("POST", "/api/auth/login", {"username": "admin", "password": PW})

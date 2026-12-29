@@ -1,0 +1,13 @@
+# lab artifacts — never commit the CHR image, keys, secrets or runtime state
+image/
+edge-state/
+*.img
+*.img.zip
+*.key
+edge.toml
+lab-facts.json
+setup.rsc
+disk.qcow2
+run-logs/
+vmtest-aether.log
+*.log
